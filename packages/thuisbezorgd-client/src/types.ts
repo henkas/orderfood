@@ -22,9 +22,20 @@ export interface TBListingRestaurant {
     starRating?: number;
   };
   isNew?: boolean;
+  driveDistanceMeters?: number;
+  openingTimeLocal?: string;
+  deliveryOpeningTimeLocal?: string;
+  isCollection?: boolean;
+  isDelivery?: boolean;
   isOpenNowForDelivery?: boolean;
   isOpenNowForCollection?: boolean;
+  isOpenNowForPreorder?: boolean;
+  isTemporarilyOffline?: boolean;
+  defaultDisplayRank?: number;
+  isTemporaryBoost?: boolean;
+  isPremier?: boolean;
   deliveryEtaMinutes?: {
+    approximate?: number;
     rangeLower?: number;
     rangeUpper?: number;
   };
@@ -41,10 +52,15 @@ export interface TBListingRestaurant {
   };
   cuisines?: TBCuisine[];
   logoUrl?: string;
+  bannerUrl?: string;
+  partnerHeaderInfo?: unknown;
+  isTestRestaurant?: boolean;
   deals?: Array<{
     description?: string;
     offerType?: string;
   }>;
+  tags?: unknown[];
+  availability?: unknown;
 }
 
 export interface TBListingPageState {
@@ -54,6 +70,106 @@ export interface TBListingPageState {
   restaurants: {
     lists: Record<string, TBListingRestaurant>;
   };
+}
+
+export interface TBDiscoveryResponse {
+  restaurants: TBListingRestaurant[];
+  deliveryFees?: {
+    restaurants?: Record<string, {
+      restaurantId: string;
+      minimumOrderValue?: number;
+      bands?: Array<{ minimumAmount?: number; fee?: number }>;
+    }>;
+  };
+}
+
+export interface TBGeocodeResponse {
+  geometry: {
+    type: 'Point';
+    coordinates: [number, number];
+  };
+  properties?: {
+    structuredAddress?: { postcode?: string };
+  };
+}
+
+export interface TBOrderHistoryResponse {
+  orders: TBOrderHistoryItem[];
+}
+
+export interface TBOrderHistoryItem {
+  id: string;
+  friendlyId: string;
+  information: {
+    createdAt: string;
+  };
+  basket: {
+    total: number;
+    items: Array<{
+      productId: string;
+      name: string;
+      unitPrice: number;
+      requiredAccessories?: Array<{ accessoryId: string }>;
+      optionalAccessories?: Array<{ accessoryId: string }>;
+    }>;
+    summary?: {
+      items?: Array<{
+        id: string;
+        quantity: number;
+      }>;
+    };
+  };
+  restaurant: {
+    displayName: string;
+  };
+  status: {
+    value: string;
+    estimatedCompletion?: {
+      start?: string;
+      end?: string;
+    } | null;
+  };
+}
+
+export interface TBOrderStatusResponse {
+  id: string;
+  restaurantName: string;
+  status: TBOrderStatus;
+  isForDelivery?: boolean;
+  timestamp?: string;
+  serviceType?: string;
+  deliveryModel?: string;
+  storefrontType?: string;
+  deliveryModelOptions?: unknown;
+}
+
+export interface TBOrderStatus {
+  isActive: boolean;
+  value: string;
+  isDelayed?: boolean;
+  isRecent?: boolean;
+  timeZone?: string;
+  initialDueDate?: string | null;
+  delay?: string;
+  currentDueDate?: string | null;
+  finishedAt?: string | null;
+  estimatedCompletion?: {
+    start?: string;
+    end?: string;
+  } | null;
+  estimatedCompletionInMinutes?: number | null;
+  confidence?: string;
+  tracking?: { providerName?: string; channelName?: string; channelKey?: string } | null;
+  courierChat?: { providerName?: string; channelName?: string; channelKey?: string } | null;
+  history?: Array<{
+    value: string;
+    timestamp?: string;
+    dueDate?: string | null;
+    confidence?: string;
+    reason?: string;
+  }>;
+  upcoming?: Array<{ value: string; sortOrder?: number }>;
+  statusReason?: string;
 }
 
 export interface TBImageSource {
@@ -241,7 +357,23 @@ export interface TBSavedAddress {
   ZipCode?: string;
   AddressName?: string;
   Line1?: string;
+  Line2?: string;
+  Line3?: string;
+  Line4?: string;
+  AdditionalInformation?: {
+    Floor?: string;
+    FlatNumber?: string;
+    AccessCode?: string;
+    [key: string]: string | undefined;
+  };
+  Geolocation?: {
+    Latitude?: number;
+    Longitude?: number;
+    GooglePlaceId?: string;
+  };
 }
+
+export type TBAddressMutationPayload = Omit<TBSavedAddress, 'AddressId'>;
 
 export interface TBSavedAddressesResponse {
   Addresses: TBSavedAddress[];

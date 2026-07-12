@@ -5,6 +5,8 @@ import {
   mapRestaurantMenu,
   mapSavedAddresses,
   mapWalletPaymentMethods,
+  mapOrderHistoryItem,
+  mapOrderStatus,
 } from '../src/mappers.js';
 import type {
   TBCheckoutResponse,
@@ -12,6 +14,7 @@ import type {
   TBRestaurantCdnData,
   TBSavedAddressesResponse,
   TBWalletResponse,
+  TBOrderHistoryItem,
 } from '../src/types.js';
 
 const listingRestaurant: TBListingRestaurant = {
@@ -33,6 +36,12 @@ const listingRestaurant: TBListingRestaurant = {
     starRating: 4,
   },
   isOpenNowForDelivery: true,
+  isOpenNowForCollection: false,
+  isOpenNowForPreorder: true,
+  isDelivery: true,
+  isCollection: true,
+  driveDistanceMeters: 1250,
+  isPremier: true,
   deliveryEtaMinutes: {
     rangeLower: 35,
     rangeUpper: 50,
@@ -218,7 +227,9 @@ const savedAddresses: TBSavedAddressesResponse = {
       City: 'Den Haag',
       ZipCode: '2572 GD',
       AddressName: 'Home',
-      Line1: 'Kempstraat 141',
+      Line1: 'Kempstraat',
+      Line2: '141',
+      Geolocation: { Latitude: 52.07, Longitude: 4.3 },
     },
   ],
   DefaultAddress: 5659709812,
@@ -242,6 +253,63 @@ const walletResponse: TBWalletResponse = {
   ],
 };
 
+const orderHistoryItem: TBOrderHistoryItem = {
+  id: 'order-internal-id',
+  friendlyId: 'PWF4GW',
+  information: { createdAt: '2026-07-12T12:01:35+00:00' },
+  restaurant: { displayName: 'Cafetaria de Snoek' },
+  status: {
+    value: 'Accepted',
+    estimatedCompletion: { end: '2026-07-12T15:45:00+02:00' },
+  },
+  basket: {
+    total: 19.1,
+    items: [{
+      productId: 'product-1',
+      name: 'Kapsalon Special Shawarma',
+      unitPrice: 13.9,
+      requiredAccessories: [{ accessoryId: 'size-large' }],
+    }],
+    summary: { items: [{ id: 'product-1', quantity: 1 }] },
+  },
+};
+
+describe('mapOrderHistoryItem', () => {
+  it('maps the live order-history shape to a normalized order', () => {
+    expect(mapOrderHistoryItem(orderHistoryItem)).toEqual({
+      id: 'order-internal-id',
+      platform: 'thuisbezorgd',
+      status: 'confirmed',
+      restaurant_name: 'Cafetaria de Snoek',
+      items: [{
+        item_id: 'product-1',
+        name: 'Kapsalon Special Shawarma',
+        quantity: 1,
+        unit_price: 1390,
+        selected_options: [{ group_id: 'accessory', option_id: 'size-large' }],
+      }],
+      total: 1910,
+      placed_at: '2026-07-12T12:01:35+00:00',
+      estimated_delivery: '2026-07-12T15:45:00+02:00',
+    });
+  });
+});
+
+describe('mapOrderStatus', () => {
+  it.each([
+    ['AwaitingPayment', 'pending'],
+    ['Processing', 'pending'],
+    ['Accepted', 'confirmed'],
+    ['InKitchen', 'preparing'],
+    ['OnTheWay', 'picked_up'],
+    ['Completed', 'delivered'],
+    ['Cancelled', 'cancelled'],
+    ['Rejected', 'cancelled'],
+  ])('maps %s to %s', (value, expected) => {
+    expect(mapOrderStatus(value)).toBe(expected);
+  });
+});
+
 describe('mapRestaurantSummary', () => {
   it('maps SSR listing restaurant data to Restaurant', () => {
     const restaurant = mapRestaurantSummary(listingRestaurant);
@@ -251,6 +319,12 @@ describe('mapRestaurantSummary', () => {
     expect(restaurant.min_order).toBe(1000);
     expect(restaurant.delivery_time_min).toBe(35);
     expect(restaurant.cuisine).toEqual(['Burgers', '100% Halal']);
+    expect(restaurant.open_for_delivery_now).toBe(true);
+    expect(restaurant.open_for_collection_now).toBe(false);
+    expect(restaurant.service_options).toEqual(['delivery', 'collection', 'preorder']);
+    expect(restaurant.distance_meters).toBe(1250);
+    expect(restaurant.is_premier).toBe(true);
+    expect(restaurant.source_data?.restaurant).toEqual(listingRestaurant);
   });
 });
 
@@ -283,7 +357,9 @@ describe('mapSavedAddresses', () => {
     expect(addresses).toHaveLength(1);
     expect(addresses[0].id).toBe('5659709812');
     expect(addresses[0].label).toBe('Home');
-    expect(addresses[0].formatted).toContain('Kempstraat 141');
+    expect(addresses[0].formatted).toBe('Kempstraat 141, 2572 GD, Den Haag');
+    expect(addresses[0].lat).toBe(52.07);
+    expect(addresses[0].lng).toBe(4.3);
   });
 });
 

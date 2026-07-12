@@ -20,11 +20,70 @@ import type {
   TBRestaurantCdnData,
   TBSavedAddressesResponse,
   TBWalletResponse,
+  TBOrderHistoryItem,
 } from './types.js';
+import type { Order, OrderStatus } from '@orderfood/shared';
+
+export function mapOrderHistoryItem(order: TBOrderHistoryItem): Order {
+  const quantities = new Map(
+    (order.basket.summary?.items ?? []).map((item) => [item.id, item.quantity]),
+  );
+  return {
+    id: order.id,
+    platform: 'thuisbezorgd',
+    status: mapOrderStatus(order.status.value),
+    restaurant_name: order.restaurant.displayName,
+    items: order.basket.items.map((item) => ({
+      item_id: item.productId,
+      name: item.name,
+      quantity: quantities.get(item.productId) ?? 1,
+      unit_price: Math.round(item.unitPrice * 100),
+      selected_options: [
+        ...(item.requiredAccessories ?? []),
+        ...(item.optionalAccessories ?? []),
+      ].map((option) => ({ group_id: 'accessory', option_id: option.accessoryId })),
+    })),
+    total: Math.round(order.basket.total * 100),
+    placed_at: order.information.createdAt,
+    ...(order.status.estimatedCompletion?.end
+      ? { estimated_delivery: order.status.estimatedCompletion.end }
+      : {}),
+  };
+}
+
+export function mapOrderStatus(value: string): OrderStatus {
+  switch (value.toLowerCase()) {
+    case 'accepted':
+    case 'confirmed':
+      return 'confirmed';
+    case 'preparing':
+    case 'inkitchen':
+      return 'preparing';
+    case 'ontheway':
+    case 'pickedup':
+      return 'picked_up';
+    case 'completed':
+    case 'delivered':
+      return 'delivered';
+    case 'cancelled':
+    case 'rejected':
+      return 'cancelled';
+    default:
+      return 'pending';
+  }
+}
 
 export function mapRestaurantSummary(
   restaurant: TBListingRestaurant,
+  feeConfig?: {
+    minimumOrderValue?: number;
+    bands?: Array<{ minimumAmount?: number; fee?: number }>;
+  },
 ): Restaurant {
+  const serviceOptions: Array<'delivery' | 'collection' | 'preorder'> = [];
+  if (restaurant.isDelivery) serviceOptions.push('delivery');
+  if (restaurant.isCollection) serviceOptions.push('collection');
+  if (restaurant.isOpenNowForPreorder) serviceOptions.push('preorder');
   return {
     id: restaurant.uniqueName,
     platform: 'thuisbezorgd',
@@ -41,6 +100,47 @@ export function mapRestaurantSummary(
       restaurant.deliveryFees?.byMaxFee?.minimumAmount ??
       0,
     image_url: restaurant.logoUrl,
+    source_id: restaurant.id,
+    address: {
+      city: restaurant.address?.city,
+      street: restaurant.address?.firstLine,
+      postcode: restaurant.address?.postalCode,
+      longitude: restaurant.address?.location?.coordinates?.[0],
+      latitude: restaurant.address?.location?.coordinates?.[1],
+    },
+    rating_count: restaurant.rating?.count,
+    is_new: restaurant.isNew,
+    distance_meters: restaurant.driveDistanceMeters,
+    opening_time: restaurant.openingTimeLocal,
+    delivery_opening_time: restaurant.deliveryOpeningTimeLocal,
+    supports_delivery: restaurant.isDelivery,
+    supports_collection: restaurant.isCollection,
+    open_for_delivery_now: restaurant.isOpenNowForDelivery,
+    open_for_collection_now: restaurant.isOpenNowForCollection,
+    open_for_preorder_now: restaurant.isOpenNowForPreorder,
+    temporarily_offline: restaurant.isTemporarilyOffline,
+    delivery_eta: {
+      approximate: restaurant.deliveryEtaMinutes?.approximate,
+      min: restaurant.deliveryEtaMinutes?.rangeLower,
+      max: restaurant.deliveryEtaMinutes?.rangeUpper,
+    },
+    delivery_fee_bands: feeConfig?.bands?.map((band) => ({
+      minimum_order: band.minimumAmount ?? 0,
+      fee: band.fee ?? 0,
+    })),
+    service_options: serviceOptions,
+    deals: restaurant.deals?.map((deal) => ({
+      description: deal.description,
+      type: deal.offerType,
+    })),
+    tags: restaurant.tags,
+    availability: restaurant.availability,
+    banner_url: restaurant.bannerUrl,
+    is_premier: restaurant.isPremier,
+    source_data: {
+      restaurant,
+      ...(feeConfig ? { deliveryFees: feeConfig } : {}),
+    },
   };
 }
 
@@ -48,10 +148,10 @@ export function mapRestaurantMenu(
   restaurant: TBRestaurantCdnData,
 ): RestaurantWithMenu {
   const modifierGroups = new Map(
-    restaurant.modifierGroups.map((group) => [group.id, group]),
+    (restaurant.modifierGroups ?? []).map((group) => [group.id, group]),
   );
   const modifierSets = new Map(
-    restaurant.modifierSets.map((set) => [set.id, set]),
+    (restaurant.modifierSets ?? []).map((set) => [set.id, set]),
   );
 
   const categories: MenuCategory[] =
@@ -153,9 +253,19 @@ export function mapSavedAddresses(
   return (response.Addresses ?? []).map((address) => ({
     id: String(address.AddressId),
     label: address.AddressName,
-    formatted: [address.Line1, address.ZipCode, address.City]
+    formatted: [
+      [address.Line1, address.Line2].filter(Boolean).join(' '),
+      address.ZipCode,
+      address.City,
+    ]
       .filter(Boolean)
       .join(', '),
+    ...(address.Geolocation?.Latitude !== undefined
+      ? { lat: address.Geolocation.Latitude }
+      : {}),
+    ...(address.Geolocation?.Longitude !== undefined
+      ? { lng: address.Geolocation.Longitude }
+      : {}),
   }));
 }
 

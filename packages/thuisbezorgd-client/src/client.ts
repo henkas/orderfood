@@ -1,9 +1,11 @@
 import fetch from 'node-fetch';
 import type {
   Address,
+  AddressInput,
   Cart,
   CartItemOption,
   Order,
+  OrderTracking,
   OrderStatus,
   PaymentMethod,
   PlatformClient,
@@ -30,14 +32,22 @@ import {
   mapRestaurantSummary,
   mapSavedAddresses,
   mapWalletPaymentMethods,
+  mapOrderHistoryItem,
+  mapOrderStatus,
 } from './mappers.js';
 import type {
   TBBasketResponse,
+  TBAddressMutationPayload,
   TBCheckoutResponse,
+  TBDiscoveryResponse,
+  TBGeocodeResponse,
   TBListingPageState,
   TBRestaurantCdnData,
+  TBSavedAddress,
   TBSavedAddressesResponse,
   TBWalletResponse,
+  TBOrderHistoryResponse,
+  TBOrderStatusResponse,
 } from './types.js';
 
 const BASE = 'https://www.thuisbezorgd.nl/en';
@@ -51,22 +61,58 @@ export class ThuisbezorgdClient implements PlatformClient {
   private lastSearchGeoLocation:
     | { latitude: number; longitude: number }
     | null = null;
+  private readonly discoveredRestaurants = new Map<string, Restaurant>();
 
   async searchRestaurants(params: SearchParams): Promise<Restaurant[]> {
-    const listingPath = buildListingPath(params.location);
-    const postcode = extractZipCode(params.location);
-    if (postcode) {
-      this.lastSearchZipCode = postcode;
-    }
-    const html = await fetchHtml(
-      `${BASE}/delivery/food/${listingPath}?openOnWeb=true`,
-    );
-    const listingState = parseListingState(html);
+    const geocode = await this.restRequest<TBGeocodeResponse>('/geocode/nl', {
+      method: 'POST',
+      body: JSON.stringify({
+        addressLines: [params.location],
+        noPostcodeFilter: false,
+      }),
+    });
+    const [longitude, latitude] = geocode.geometry.coordinates;
+    this.lastSearchGeoLocation = { latitude, longitude };
+    this.lastSearchZipCode =
+      normalizeZipCode(geocode.properties?.structuredAddress?.postcode) ??
+      extractZipCode(params.location);
 
-    let restaurants = listingState.restaurantList.filteredRestaurantIds
-      .map((restaurantId) => listingState.restaurants.lists[restaurantId])
-      .filter(Boolean)
-      .map((restaurant) => mapRestaurantSummary(restaurant));
+    const query = new URLSearchParams({
+      latitude: String(latitude),
+      longitude: String(longitude),
+      serviceType: params.service_type ?? 'delivery',
+      ratingsOutOfFive: 'true',
+      'include-test-partners': 'false',
+      'je-tgl-ops_include_closed': 'true',
+      defaultLayout: 'variant_2',
+    });
+    const discovery = await this.restGet<TBDiscoveryResponse>(
+      `/discovery/nl/restaurants/enriched?${query}`,
+      'application/json;v=3',
+    );
+
+    let restaurants = discovery.restaurants.map((restaurant) => {
+      const fee = discovery.deliveryFees?.restaurants?.[restaurant.id];
+      const summary = mapRestaurantSummary({
+        ...restaurant,
+        deliveryFees: fee ? {
+          byMinFee: {
+            minimumAmount: fee.minimumOrderValue,
+            fee: fee.bands?.[0]?.fee,
+          },
+        } : restaurant.deliveryFees,
+      }, fee);
+      this.discoveredRestaurants.set(summary.id, summary);
+      return summary;
+    });
+
+    if (params.open_now) {
+      restaurants = restaurants.filter((restaurant) =>
+        params.service_type === 'collection'
+          ? restaurant.open_for_collection_now
+          : restaurant.open_for_delivery_now,
+      );
+    }
 
     if (params.query) {
       const query = params.query.toLowerCase();
@@ -88,7 +134,14 @@ export class ThuisbezorgdClient implements PlatformClient {
   async getRestaurant(restaurantId: string): Promise<RestaurantWithMenu> {
     const html = await fetchHtml(`${BASE}/menu/${restaurantId}`);
     const restaurant = parseMenuState(html);
-    return mapRestaurantMenu(restaurant);
+    const menu = mapRestaurantMenu(restaurant);
+    const discovery = this.discoveredRestaurants.get(restaurantId);
+    return {
+      ...menu,
+      ...discovery,
+      categories: menu.categories,
+      image_url: menu.image_url ?? discovery?.image_url,
+    };
   }
 
   async getCart(): Promise<Cart | null> {
@@ -171,10 +224,17 @@ export class ThuisbezorgdClient implements PlatformClient {
 
   async clearCart(): Promise<void> {
     if (!this.basketId) return;
-    await this.restRequest(`/basket/${this.basketId}`, {
-      method: 'DELETE',
-    });
-    this.basketId = null;
+    try {
+      await this.restRequest(`/basket/${this.basketId}`, {
+        method: 'DELETE',
+      });
+    } catch (error) {
+      // Checkout can invalidate the basket before the explicit delete reaches
+      // the basket service. A missing basket is already the desired result.
+      if (!(error instanceof NotFoundError)) throw error;
+    } finally {
+      this.basketId = null;
+    }
   }
 
   async getSavedAddresses(): Promise<Address[]> {
@@ -182,6 +242,31 @@ export class ThuisbezorgdClient implements PlatformClient {
       '/applications/international/consumer/me/address',
     );
     return mapSavedAddresses(response);
+  }
+
+  async addAddress(address: AddressInput): Promise<Address> {
+    const payload = await this.buildAddressPayload(address);
+    const response = await this.restRequest<TBSavedAddress>(
+      '/applications/international/consumer/me/address',
+      { method: 'POST', body: JSON.stringify(payload) },
+    );
+    return this.resolveSavedAddress(response, address);
+  }
+
+  async updateAddress(addressId: string, address: AddressInput): Promise<Address> {
+    const payload = await this.buildAddressPayload(address);
+    const response = await this.restRequest<TBSavedAddress>(
+      `/applications/international/consumer/me/address/${encodeURIComponent(addressId)}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+    );
+    return this.resolveSavedAddress(response, address, addressId);
+  }
+
+  async deleteAddress(addressId: string): Promise<void> {
+    await this.restRequest(
+      `/applications/international/consumer/me/address/${encodeURIComponent(addressId)}`,
+      { method: 'DELETE' },
+    );
   }
 
   async getPaymentMethods(): Promise<PaymentMethod[]> {
@@ -200,14 +285,54 @@ export class ThuisbezorgdClient implements PlatformClient {
 
   async trackOrder(
     orderId: string,
-  ): Promise<{ status: OrderStatus; details: string }> {
-    void orderId;
-    throw basketStub();
+  ): Promise<OrderTracking> {
+    const response = await this.restGet<TBOrderStatusResponse>(
+      `/consumer/me/orders/nl/${encodeURIComponent(orderId)}/status`,
+    );
+    const status = mapOrderStatus(response.status.value);
+    const details = [
+      `${response.restaurantName}: ${response.status.value}`,
+      response.status.isDelayed ? 'delayed' : null,
+      response.status.estimatedCompletion?.start && response.status.estimatedCompletion?.end
+        ? `estimated ${response.status.estimatedCompletion.start}–${response.status.estimatedCompletion.end}`
+        : response.status.currentDueDate
+          ? `due ${response.status.currentDueDate}`
+          : null,
+    ].filter(Boolean).join('; ');
+    return {
+      status,
+      details,
+      raw_status: response.status.value,
+      is_active: response.status.isActive,
+      is_recent: response.status.isRecent,
+      is_delayed: response.status.isDelayed,
+      delay: response.status.delay,
+      initial_due_date: response.status.initialDueDate,
+      current_due_date: response.status.currentDueDate,
+      estimated_start: response.status.estimatedCompletion?.start,
+      estimated_end: response.status.estimatedCompletion?.end,
+      confidence: response.status.confidence,
+      service_type: response.serviceType,
+      delivery_model: response.deliveryModel,
+      is_for_delivery: response.isForDelivery,
+      courier_tracking_available: Boolean(response.status.tracking),
+      courier_chat_available: Boolean(response.status.courierChat),
+      history: response.status.history?.map((event) => ({
+        status: event.value,
+        timestamp: event.timestamp,
+        due_date: event.dueDate,
+        confidence: event.confidence,
+        reason: event.reason,
+      })),
+      upcoming: response.status.upcoming?.map((event) => event.value),
+    };
   }
 
   async getOrderHistory(limit?: number): Promise<Order[]> {
-    void limit;
-    throw basketStub();
+    const response = await this.restGet<TBOrderHistoryResponse>(
+      '/consumer/me/orders/nl?ratingsOutOfFive=true',
+    );
+    return response.orders.slice(0, limit ?? 10).map(mapOrderHistoryItem);
   }
 
   async cancelOrder(orderId: string): Promise<void> {
@@ -233,6 +358,51 @@ export class ThuisbezorgdClient implements PlatformClient {
     return this.credentials;
   }
 
+  private async buildAddressPayload(address: AddressInput): Promise<TBAddressMutationPayload> {
+    const postcode = normalizeZipCode(address.postcode);
+    if (!postcode) {
+      throw new ValidationError('A valid Dutch postcode is required.', 'INVALID_POSTCODE');
+    }
+    const geocode = await this.restRequest<TBGeocodeResponse>('/geocode/nl', {
+      method: 'POST',
+      body: JSON.stringify({
+        addressLines: [`${address.street} ${address.street_number}, ${postcode} ${address.city}`],
+        noPostcodeFilter: false,
+      }),
+    });
+    const [longitude, latitude] = geocode.geometry.coordinates;
+    return {
+      AddressName: address.label ?? 'Address',
+      City: address.city,
+      ZipCode: postcode,
+      Line1: address.street,
+      Line2: address.street_number,
+      Line3: address.notes ?? '',
+      Line4: address.floor ?? '',
+      AdditionalInformation: {
+        Floor: address.floor,
+        FlatNumber: address.apartment,
+        AccessCode: address.access_code,
+      },
+      Geolocation: { Latitude: latitude, Longitude: longitude },
+    };
+  }
+
+  private async resolveSavedAddress(
+    response: TBSavedAddress,
+    input: AddressInput,
+    addressId?: string,
+  ): Promise<Address> {
+    if (response?.AddressId) return mapSavedAddresses({ Addresses: [response] })[0];
+    const addresses = await this.getSavedAddresses();
+    const expected = `${input.street} ${input.street_number}`.toLowerCase();
+    const match = addresses.find((entry) =>
+      entry.id === addressId || entry.formatted.toLowerCase().startsWith(expected),
+    );
+    if (!match) throw new NotFoundError('Saved address was not returned after mutation.', 'ADDRESS_NOT_FOUND');
+    return match;
+  }
+
   private async restGet<T>(
     path: string,
     contentType = 'application/json',
@@ -254,6 +424,8 @@ export class ThuisbezorgdClient implements PlatformClient {
       headers: {
         authorization: `Bearer ${creds.access_token}`,
         accept: 'application/json, text/plain, */*',
+        'accept-tenant': 'nl',
+        'x-jet-application': 'OneWeb',
         'content-type': contentType,
       },
       body: init.body,
@@ -269,8 +441,9 @@ export class ThuisbezorgdClient implements PlatformClient {
       throw new NotFoundError(`Thuisbezorgd resource not found: ${path}`, 'NOT_FOUND');
     }
     if (!res.ok) {
+      const responseBody = (await res.text()).slice(0, 500);
       throw new PlatformError(
-        `Thuisbezorgd REST request failed: ${res.status}`,
+        `Thuisbezorgd REST request failed: ${res.status}${responseBody ? ` ${responseBody}` : ''}`,
         'HTTP_ERROR',
         res.status,
       );
@@ -305,7 +478,22 @@ export function parseMenuState(html: string): TBRestaurantCdnData {
       'MENU_PARSE_FAILED',
     );
   }
-  return cdn.restaurant;
+  const menuStateStart = html.indexOf('"truncatedItems":');
+  if (menuStateStart === -1) return cdn.restaurant;
+  return {
+    ...cdn.restaurant,
+    items: extractNamedObject(html, 'items', menuStateStart) as TBRestaurantCdnData['items'],
+    modifierGroups: extractNamedArray(
+      html,
+      'modifierGroups',
+      menuStateStart,
+    ) as TBRestaurantCdnData['modifierGroups'],
+    modifierSets: extractNamedArray(
+      html,
+      'modifierSets',
+      menuStateStart,
+    ) as TBRestaurantCdnData['modifierSets'],
+  };
 }
 
 async function fetchHtml(url: string): Promise<string> {
@@ -329,9 +517,30 @@ async function fetchHtml(url: string): Promise<string> {
   return res.text();
 }
 
-function extractNamedObject(html: string, name: string): unknown {
+function extractNamedObject(
+  html: string,
+  name: string,
+  startIndex = 0,
+): unknown {
+  return extractNamedJson(html, name, startIndex, '{');
+}
+
+function extractNamedArray(
+  html: string,
+  name: string,
+  startIndex = 0,
+): unknown {
+  return extractNamedJson(html, name, startIndex, '[');
+}
+
+function extractNamedJson(
+  html: string,
+  name: string,
+  startIndex: number,
+  openingCharacter: '{' | '[',
+): unknown {
   const marker = `"${name}":`;
-  const markerIndex = html.indexOf(marker);
+  const markerIndex = html.indexOf(marker, startIndex);
   if (markerIndex === -1) {
     throw new NotFoundError(
       `Unable to find "${name}" in Thuisbezorgd page state`,
@@ -339,18 +548,20 @@ function extractNamedObject(html: string, name: string): unknown {
     );
   }
 
-  const objectStart = html.indexOf('{', markerIndex + marker.length);
-  if (objectStart === -1) {
+  const valueStart = html.indexOf(openingCharacter, markerIndex + marker.length);
+  if (valueStart === -1) {
     throw new NotFoundError(
-      `Unable to find object start for "${name}"`,
+      `Unable to find value start for "${name}"`,
       'STATE_NOT_FOUND',
     );
   }
 
-  return JSON.parse(extractBalancedJson(html, objectStart));
+  return JSON.parse(extractBalancedJson(html, valueStart));
 }
 
 function extractBalancedJson(source: string, startIndex: number): string {
+  const openingCharacter = source[startIndex];
+  const closingCharacter = openingCharacter === '[' ? ']' : '}';
   let depth = 0;
   let inString = false;
   let escaped = false;
@@ -375,9 +586,9 @@ function extractBalancedJson(source: string, startIndex: number): string {
 
     if (inString) continue;
 
-    if (ch === '{') {
+    if (ch === openingCharacter) {
       depth += 1;
-    } else if (ch === '}') {
+    } else if (ch === closingCharacter) {
       depth -= 1;
       if (depth === 0) {
         return source.slice(startIndex, index + 1);
@@ -391,17 +602,6 @@ function extractBalancedJson(source: string, startIndex: number): string {
   );
 }
 
-function buildListingPath(location: string): string {
-  const postcodeMatch = location.match(/\b\d{4}\s?[A-Za-z]{2}\b/);
-  if (!postcodeMatch) {
-    return slugify(location);
-  }
-
-  const postcode = postcodeMatch[0].replace(/\s+/g, '').toLowerCase();
-  const city = slugify(location.replace(postcodeMatch[0], '').trim());
-  return city ? `${city}-${postcode}` : postcode;
-}
-
 function extractZipCode(location: string): string | null {
   const postcodeMatch = location.match(/\b\d{4}\s?[A-Za-z]{2}\b/);
   if (!postcodeMatch) return null;
@@ -409,16 +609,9 @@ function extractZipCode(location: string): string | null {
   return `${normalized.slice(0, 4)} ${normalized.slice(4)}`;
 }
 
-function slugify(input: string): string {
-  // split on the separator then filter empty segments — avoids any trailing/leading
-  // hyphen trimming regex that CodeQL flags as polynomial-ReDoS vulnerable
-  return input
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .split('-')
-    .filter(Boolean)
-    .join('-');
+function normalizeZipCode(postcode?: string): string | null {
+  if (!postcode) return null;
+  return extractZipCode(postcode);
 }
 
 function sortRestaurants(
